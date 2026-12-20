@@ -1,0 +1,12 @@
+.cache/
+build/
+*.pfx
+*.cer
+*.msix
+*.msixbundle
+*.appx
+*.appxbundle
+*.lib
+*.exp
+*.obj
+.vs/
