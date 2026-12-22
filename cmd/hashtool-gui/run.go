@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-gui-org/go-gui/gui"
@@ -158,100 +161,63 @@ func runFileJob(
 		}
 	}
 	totalFiles := len(files)
-	completedFiles := 0
-	var completedBytes int64
+	var bytesRead atomic.Int64
+	var progressMu sync.Mutex
 	lastQueued := time.Now()
-	cancelled := false
-
-	progressValue := func() float32 {
-		if totalBytes > 0 {
-			pct := float32(completedBytes) / float32(totalBytes)
-			if pct > 1 {
-				pct = 1
-			}
-			return pct
-		}
-		if totalFiles > 0 {
-			return float32(completedFiles) / float32(totalFiles)
-		}
-		return 0
-	}
-
-	queueProgress := func(force bool) {
-		if !force && time.Since(lastQueued) < 100*time.Millisecond {
+	progress := func(_ int, n int64) {
+		if n <= 0 {
 			return
 		}
-		lastQueued = time.Now()
-		pct := progressValue()
-		status := fmt.Sprintf("Hashing %d of %d files...", completedFiles+1, totalFiles)
-		if completedFiles >= totalFiles {
-			status = fmt.Sprintf("Finished %d of %d files.", completedFiles, totalFiles)
+		read := bytesRead.Add(n)
+		if totalBytes <= 0 {
+			return
 		}
+		pct := float32(read) / float32(totalBytes)
+		if pct > 1 {
+			pct = 1
+		}
+		now := time.Now()
+		progressMu.Lock()
+		if now.Sub(lastQueued) < 100*time.Millisecond && pct < 1 {
+			progressMu.Unlock()
+			return
+		}
+		lastQueued = now
+		progressMu.Unlock()
+
 		w.QueueCommand(func(w *gui.Window) {
 			app := gui.State[appState](w)
 			if !app.Busy {
 				return
 			}
 			app.Progress = pct
-			app.Status = status
+			app.Status = fmt.Sprintf("Hashing %d file(s)...", totalFiles)
 		})
 	}
 
-	for _, file := range files {
-		if ctx.Err() != nil {
-			cancelled = true
-			break
-		}
-
-		progress := func(n int64) {
-			if totalBytes <= 0 {
-				return
-			}
-			pct := float32(completedBytes+n) / float32(totalBytes)
-			if pct > 1 {
-				pct = 1
-			}
-			if time.Since(lastQueued) < 100*time.Millisecond && pct < 1 {
-				return
-			}
-			lastQueued = time.Now()
-			currentFile := completedFiles + 1
-			w.QueueCommand(func(w *gui.Window) {
-				app := gui.State[appState](w)
-				if !app.Busy {
-					return
-				}
-				app.Progress = pct
-				app.Status = fmt.Sprintf("Hashing %d of %d files...", currentFile, totalFiles)
-			})
-		}
-
-		queueProgress(false)
-		digests, n, err := hashes.HashFile(ctx, file, specs, progress)
-		completedBytes += n
-
-		if err != nil {
-			if ctx.Err() != nil {
+	results := hashes.HashFiles(ctx, files, specs, 0, progress)
+	cancelled := ctx.Err() != nil
+	completedFiles := 0
+	for _, result := range results {
+		if result.Err != nil {
+			if errors.Is(result.Err, context.Canceled) {
 				cancelled = true
-				break
+				continue
 			}
-			completedFiles++
-			errs = append(errs, fmt.Sprintf("%s: %v", file, err))
-			queueProgress(false)
+			errs = append(errs, fmt.Sprintf("%s: %v", result.Path, result.Err))
 			continue
 		}
 
 		completedFiles++
-		appendDigestBlock(&out, file, digests)
+		appendDigestBlock(&out, result.Path, result.Digests)
 
 		if writeSidecars {
-			for _, digest := range digests {
-				if err := sidecar.Write(file, digest.Spec.ID, digest.Sum, protected); err != nil {
+			for _, digest := range result.Digests {
+				if err := sidecar.Write(result.Path, digest.Spec.ID, digest.Sum, protected); err != nil {
 					errs = append(errs, err.Error())
 				}
 			}
 		}
-		queueProgress(false)
 	}
 
 	if ctx.Err() != nil {
@@ -259,14 +225,22 @@ func runFileJob(
 	}
 
 	status := fmt.Sprintf("Done. Hashed %d file(s).", completedFiles)
-	progress := float32(1)
+	finalProgress := float32(1)
 	if cancelled {
 		status = "Cancelled."
-		progress = progressValue()
+		finalProgress = 0
+		if totalBytes > 0 {
+			finalProgress = float32(bytesRead.Load()) / float32(totalBytes)
+			if finalProgress > 1 {
+				finalProgress = 1
+			}
+		} else if totalFiles > 0 {
+			finalProgress = float32(completedFiles) / float32(totalFiles)
+		}
 	} else if len(errs) > 0 {
 		status = fmt.Sprintf("Completed with %d error(s).", len(errs))
 	}
-	finishRun(w, finalResults(out.String(), errs), status, progress)
+	finishRun(w, finalResults(out.String(), errs), status, finalProgress)
 }
 
 func appendDigestBlock(out *strings.Builder, label string, digests []hashes.Digest) {

@@ -10,6 +10,7 @@ The GUI is written with [go-gui](https://github.com/go-gui-org/go-gui), a pure-G
 
 - Hash strings, one file, or multiple files.
 - No default single hash: when `-h` is omitted, **all** supported hashes are calculated.
+- Independent hash algorithms within one file run concurrently, and multiple files are hashed concurrently with a worker pool sized to `GOMAXPROCS`.
 - Choose any subset of hashes with `-h`, case-insensitively.
 - SHA-2, SHA-3, SHAKE, BLAKE2b, BLAKE2s, BLAKE3, legacy hashes, and non-cryptographic checksums.
 - Recursive directory traversal and Go `regexp` filtering.
@@ -249,7 +250,7 @@ go test ./...
 The test suite covers:
 
 - Known-answer vectors for all 34 supported algorithms.
-- Streaming consistency, cancellation, alias resolution, and output size checks.
+- Streaming consistency, cancellation, alias resolution, output size checks, and concurrency checks.
 - Recursive scanning and Go regexp filtering.
 - Sidecar naming, GNU content, overwrite behavior, temporary-file cleanup, and input protection.
 - CLI modes, exit codes, strict file mode, string mode, and sidecar handling.

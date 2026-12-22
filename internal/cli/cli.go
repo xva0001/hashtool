@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -99,42 +100,49 @@ func run(ctx context.Context, opts *options, specs []hashes.Spec, stdout, stderr
 }
 
 func hashFiles(ctx context.Context, files []string, opts *options, specs []hashes.Spec, stdout, stderr io.Writer) int {
-	protected, err := sidecar.ProtectedKeys(files)
-	if err != nil {
-		fmt.Fprintf(stderr, "hashtool: %v\n", err)
-		return 1
+	var protected map[string]struct{}
+	if opts.output {
+		var err error
+		protected, err = sidecar.ProtectedKeys(files)
+		if err != nil {
+			fmt.Fprintf(stderr, "hashtool: %v\n", err)
+			return 1
+		}
 	}
 
+	results := hashes.HashFiles(ctx, files, specs, 0, nil)
 	exitCode := 0
-	for _, file := range files {
-		if ctx.Err() != nil {
-			fmt.Fprintln(stderr, "hashtool: cancelled")
-			return 130
-		}
-
-		digests, _, err := hashes.HashFile(ctx, file, specs, nil)
-		if err != nil {
-			if ctx.Err() != nil {
-				fmt.Fprintln(stderr, "hashtool: cancelled")
-				return 130
+	cancelled := ctx.Err() != nil
+	for _, result := range results {
+		if result.Err != nil {
+			if errors.Is(result.Err, context.Canceled) {
+				cancelled = true
+				continue
 			}
-			fmt.Fprintf(stderr, "hashtool: %s: %v\n", file, err)
+			fmt.Fprintf(stderr, "hashtool: %s: %v\n", result.Path, result.Err)
 			exitCode = 1
 			continue
 		}
 
-		fmt.Fprintln(stdout, file)
-		printDigests(stdout, digests)
+		fmt.Fprintln(stdout, result.Path)
+		printDigests(stdout, result.Digests)
 		fmt.Fprintln(stdout)
 
 		if opts.output {
-			for _, digest := range digests {
-				if err := sidecar.Write(file, digest.Spec.ID, digest.Sum, protected); err != nil {
+			for _, digest := range result.Digests {
+				if err := sidecar.Write(result.Path, digest.Spec.ID, digest.Sum, protected); err != nil {
 					fmt.Fprintf(stderr, "hashtool: %v\n", err)
 					exitCode = 1
 				}
 			}
 		}
+	}
+	if ctx.Err() != nil {
+		cancelled = true
+	}
+	if cancelled {
+		fmt.Fprintln(stderr, "hashtool: cancelled")
+		return 130
 	}
 	return exitCode
 }
